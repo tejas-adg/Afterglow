@@ -38,7 +38,7 @@ Open `build-vs/Afterglow.slnx`, select **Release | x64** and the **Afterglow** s
 
 ## Development status
 
-Private, unsigned pre-release. The x64 Release build compiled. On the development machine, Windows Application Control blocked the most recent preview launch and the test runner could not start the test executable.
+Unsigned, source-only pre-release. The x64 Release build compiled. On the development machine, Windows Application Control blocked the most recent preview launch and the test runner could not start the test executable.
 
 Before internet distribution, set up Azure Artifact Signing Basic and a verified Public Trust profile. Sign and timestamp the final Release executable, verify its signature, and test it with Smart App Control enabled.
 
