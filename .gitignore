@@ -1,0 +1,22 @@
+# Track only reviewed project sources and original art. Add future paths explicitly.
+*
+!/assets/
+!/assets/readme/
+!/.gitignore
+!/CMakeLists.txt
+!/Afterglow.rc
+!/main.cpp
+!/spectrum.h
+!/ring_motion.h
+!/device_footer.h
+!/frequency_label.h
+!/resource.h
+!/spectrum_test.cpp
+!/README.md
+!/assets/afterglow.ico
+!/assets/afterglow.svg
+!/assets/make_icon.ps1
+!/assets/readme/audio.svg
+!/assets/readme/cpp.svg
+!/assets/readme/night.svg
+!/assets/readme/version.svg
