@@ -2,6 +2,8 @@
 
 ![v0.0.9 pre-release](assets/readme/version.svg) ![C++20](assets/readme/cpp.svg) ![Windows WASAPI](assets/readme/audio.svg)
 
+> Lo, the ring hath eight and forty spokes, and the first beareth the mark of eight and forty hertz. By chance alone did number rhyme with note.
+
 # Afterglow
 
 Play a track with a kick and a hi-hat. The kick swells the pink rim. The hi-hat lifts a gold wedge farther around the circle. Each wedge reads a different part of the same 2,048-sample spectrum.
