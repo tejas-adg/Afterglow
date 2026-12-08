@@ -12,6 +12,8 @@ Play a track with a kick and a hi-hat. The kick swells the pink rim. The hi-hat 
 
 *Live Windows playback at 3840 × 2160. The device line and part of the media title are masked for privacy.*
 
+[Watch the 30-second Afterglow demo: Overmono’s “Windsor Drop”](https://youtu.be/ZUCrjNheuUU)
+
 ## Reading the ring
 
 Afterglow listens to the default Windows multimedia playback endpoint through WASAPI loopback. Audio from players and browsers on that endpoint drives the display. The microphone stays out of the signal path. Changing the default output moves the listener to the new endpoint.
