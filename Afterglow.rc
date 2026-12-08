@@ -1,2 +1,4 @@
 #include "resource.h"
 IDI_AFTERGLOW ICON "assets/afterglow.ico"
+IDR_NEWSREADER RCDATA "assets/newsreader/Newsreader-Italic.ttf"
+IDR_MANROPE RCDATA "assets/manrope/Manrope.ttf"
