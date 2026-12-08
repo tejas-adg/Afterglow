@@ -15,6 +15,10 @@
 //    Follow the lowest nine indices separately to see how bass shapes the pink rim.
 //
 #include <windows.h>  // Windows SDK - Win32 window, message loop, timer and icon APIs.
+#include <commctrl.h>  // Subclass the native focusable link control.
+#include <initguid.h>  // Instantiate the accessibility property identifiers.
+#include <oleacc.h>  // Annotate its standard accessibility object with the link role.
+#include <dwmapi.h>  // Windows SDK: suppress the compositor border around our frame.
 #include "resource.h"  // Afterglow - IDI_AFTERGLOW identifies the icon embedded in the executable.
 #include <mmdeviceapi.h>  // Windows SDK - IMMDeviceEnumerator and IMMDevice locate the default playback endpoint.
 #include <audioclient.h>  // Windows SDK - IAudioClient starts loopback capture; IAudioCaptureClient lends audio packets.
@@ -22,6 +26,7 @@
 #include <ksmedia.h>  // Windows SDK - PCM and IEEE-float subtype GUIDs identify the extensible audio format.
 #include <d2d1.h>  // Windows SDK - Direct2D draws the elliptical rim and fills the curved wedge paths.
 #include <dwrite.h>  // Windows SDK - DirectWrite creates the font format and cached label layouts.
+#include "now_playing.h"  // Read the metadata worker's published title.
 #include "device_footer.h"  // Afterglow - format the local device line without repeating its family.
 #include "frequency_label.h"  // Afterglow - frequencyLabel turns a center frequency into compact display text.
 #include <wrl/client.h>  // Windows SDK - ComPtr releases owned COM interfaces when they go out of scope.
@@ -224,7 +229,7 @@ std::wstring footerText() {
     DWORD count=MAX_COMPUTERNAME_LENGTH+1;
     const bool named=GetComputerNameW(machine,&count)!=FALSE;
     return L"main.cpp "+compactSize(AFTERGLOW_SOURCE_BYTES)+L" \u00b7 "+AFTERGLOW_CONFIG+L" "+
-           executableSize()+L"\nv0.0.9\n"+glow::deviceFooter(named ? machine : L"Computer");
+           executableSize()+L"\nv0.0.9\n"+glow::deviceFooter(named ? machine : L"Computer")+glow::footerSeparator+L"System Audio";
 }
 
 struct View {
@@ -282,6 +287,35 @@ struct View {
         canvas->DrawTextLayout({0,0},footerLayout.Get(),brush.Get());
     }
     std::array<ComPtr<IDWriteTextLayout>,glow::Bands+1> labels{};
+    std::wstring cachedTitle;
+    float titleWidth{};
+    ComPtr<IDWriteTextLayout> titleLayout;
+
+    // Use the resting radius and legend scale only. A fixed single-line box ends
+    // eight heading-layout units above the legend box and leaves room for markers.
+    void drawNowPlaying(ID2D1RenderTarget* canvas,D2D1_POINT_2F center,float radius,float scale) {
+        auto title=playing::latest();
+        if(title.empty() || !footerFormat) return;
+        const float width=radius*1.25f/scale;
+        if(!titleLayout || title!=cachedTitle || width!=titleWidth) {
+            ComPtr<IDWriteTextLayout> layout;
+            ComPtr<IDWriteInlineObject> ellipsis;
+            DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER,0,0};
+            if(FAILED(textFactory->CreateTextLayout(title.data(),UINT32(title.size()),footerFormat.Get(),
+                    width,24,&layout)) ||
+                FAILED(layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)) ||
+                FAILED(layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)) ||
+                FAILED(layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)) ||
+                FAILED(textFactory->CreateEllipsisTrimmingSign(footerFormat.Get(),&ellipsis)) ||
+                FAILED(layout->SetTrimming(&trim,ellipsis.Get()))) return;
+            titleLayout=std::move(layout);
+            cachedTitle=std::move(title);
+            titleWidth=width;
+        }
+        canvas->SetTransform(D2D1::Matrix3x2F(scale,0,0,scale,center.x,center.y));
+        brush->SetColor(D2D1::ColorF(0.70f,0.65f,0.75f,0.64f));
+        canvas->DrawTextLayout({-width/2,-52},titleLayout.Get(),brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
     unsigned labelRate{};
     // Build upright text layouts from the current mix rate in Hz. Slot Bands holds
     // the two-line Hertz legend. Build in a temporary array so a failed layout
@@ -424,9 +458,12 @@ struct View {
         // Use the smaller resting reference here, then reserve 2.75 em + 3 DIPs
         // for glyph extents and travel even on the narrow side of a tilted oval.
         const float anchor=0.96f*radius-font*2.75f-3.0f;
+        // Give the digits 30% longer to rise and settle. Neighbors follow the same
+        // source motion through fixed hop weights, so they need no separate clock.
+        const float labelSeconds=seconds/1.30f;
         glow::Levels local{};
         for(int i=0;i<glow::Bands;++i) {
-            local[i]=labelTravel(i,radius,font,smoothed[i],seconds);
+            local[i]=labelTravel(i,radius,font,smoothed[i],labelSeconds);
         }
         // Limit combined travel to the original excursion budget, even on coincident peaks.
         const float flexLimit=0.064f*font+0.75f*radius*1.03f*0.04f;
@@ -450,27 +487,277 @@ struct View {
 
         }
         drawLabel(canvas,glow::Bands,center.x,center.y,std::clamp(radius*0.035f,9.0f,12.0f),0.64f);
-        drawFooter(canvas,s,std::clamp(radius*0.035f,9.0f,12.0f)/12.0f);
+        const float headingScale=std::clamp(radius*0.035f,9.0f,12.0f)/12.0f;
+        drawFooter(canvas,s,headingScale);
+        drawNowPlaying(canvas,center,radius,headingScale);
         canvas->SetTransform(D2D1::Matrix3x2F::Identity());
         return canvas->EndDraw();
     }
 } view;
 
-// Dispatch Win32 messages for this window. A 16 ms timer invalidates the client area; WM_PAINT draws it.
-// Resize the existing render target when possible and post quit on destruction. Return zero for handled
-// messages and forward the remaining arguments and result through DefWindowProcW.
+constexpr int captionHeight=52, buttonWidth=46, firstButton=101;
+constexpr COLORREF field=RGB(7,4,16);
+HWND scene{}, buttons[3]{};
+
+// Convert caption measurements from 96-DPI design units to this window's pixels.
+int pixels(HWND hwnd,int dips) { return MulDiv(dips,GetDpiForWindow(hwnd),96); }
+
+// This child owns the existing renderer's entire viewport, below the caption.
+// Forward hit testing to the frame so corner and side resize grips remain reachable.
+LRESULT CALLBACK sceneProc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
+    switch(msg) {
+    case WM_NCHITTEST: return HTTRANSPARENT;
+    case WM_ERASEBKGND: return 1;
+    case WM_SIZE:
+        if(view.target && FAILED(view.target->Resize(D2D1::SizeU(LOWORD(l),HIWORD(l))))) {
+            view.brush.Reset(); view.target.Reset();
+        }
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{}; BeginPaint(hwnd,&ps);
+        view.paint(hwnd); EndPaint(hwnd,&ps); return 0;
+    }
+    default: return DefWindowProcW(hwnd,msg,w,l);
+    }
+}
+
+constexpr wchar_t repositoryUrl[]=L"https://github.com/tejas-adg/Afterglow";
+HWND repositoryLink{};
+RECT linkBounds{};
+POINT pressPoint{};
+bool linkPressed{}, linkCanceled{};
+
+// Measure and optionally paint with the same fonts and origin in frame coordinates.
+RECT wordmark(HWND hwnd,HDC dc,bool paint,bool highlight) {
+    RECT r{}; GetClientRect(hwnd,&r); r.left=pixels(hwnd,28); r.top=pixels(hwnd,12); r.bottom=pixels(hwnd,captionHeight);
+    r.right-=pixels(hwnd,buttonWidth*3+6);
+    auto font=CreateFontW(-pixels(hwnd,26),0,0,0,FW_NORMAL,TRUE,FALSE,FALSE,DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_ROMAN,L"Newsreader");
+    auto old=SelectObject(dc,font); SetBkMode(dc,TRANSPARENT); SetTextColor(dc,highlight?RGB(255,241,195):RGB(255,223,150));
+    if(paint) DrawTextW(dc,L"Afterglow",-1,&r,DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
+    SIZE advance{}; GetTextExtentPoint32W(dc,L"Afterglow",9,&advance);
+    TEXTMETRICW title{}; GetTextMetricsW(dc,&title);
+    const int baseline=(r.top+r.bottom-title.tmHeight)/2+title.tmAscent;
+    // OS/2 tables: Bahnschrift x-height is 1038/2048 em; Manrope caps are
+    // 1440/2000 em. Follow the footer's responsive 14-DIP type scale.
+    RECT area{}; GetClientRect(scene,&area);
+    const float dpi=GetDpiForWindow(hwnd)/96.f;
+    const float span=std::min(area.right,area.bottom)/dpi;
+    const float scale=std::clamp(span*0.26f*0.035f,9.f,12.f)/12.f;
+    int em=std::lround(14.f*scale*dpi*(1038.f/2048)/(1440.f/2000));
+    auto tag=CreateFontW(-em,0,0,0,FW_MEDIUM,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Manrope");
+    SelectObject(dc,tag); SetTextColor(dc,highlight?RGB(206,177,216):RGB(154,132,168));
+    SetTextAlign(dc,TA_BASELINE|TA_LEFT);
+    SIZE tail{}; GetTextExtentPoint32W(dc,L"VISUALIZER",10,&tail);
+    if(paint) ExtTextOutW(dc,r.left+advance.cx+pixels(hwnd,9),baseline-pixels(hwnd,1),
+        ETO_CLIPPED,&r,L"VISUALIZER",10,nullptr);
+    SetTextAlign(dc,TA_TOP|TA_LEFT);
+    SelectObject(dc,old); DeleteObject(tag); DeleteObject(font);
+    return {r.left,baseline-title.tmAscent,std::min(r.right,r.left+advance.cx+pixels(hwnd,9)+tail.cx),
+            std::min(r.bottom,baseline+title.tmDescent)};
+}
+
+// Preserve native button capture, Space activation and accessibility invocation.
+// Cancel mouse activation irrevocably once the pointer leaves the drag tolerance.
+LRESULT CALLBACK linkProc(HWND link,UINT msg,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR) {
+    POINT pt{short(LOWORD(l)),short(HIWORD(l))};
+    if(msg==BM_CLICK) {
+        SendMessageW(GetParent(link),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(link),BN_CLICKED),reinterpret_cast<LPARAM>(link));
+        return 0;
+    }
+    if(msg==WM_SETCURSOR) { SetCursor(LoadCursor(nullptr,IDC_HAND)); return TRUE; }
+    static bool secondClick{};
+    if(msg==WM_LBUTTONDOWN || msg==WM_LBUTTONDBLCLK) {
+        // Windows classifies double clicks using the user's time and distance settings.
+        secondClick=(msg==WM_LBUTTONDBLCLK && !linkCanceled);
+        linkCanceled=false; pressPoint=pt; linkPressed=true;
+        SetFocus(link); SetCapture(link); return 0;
+    }
+    if(linkPressed && (msg==WM_MOUSEMOVE || msg==WM_LBUTTONUP)) {
+        UINT dpi=GetDpiForWindow(link);
+        if(std::abs(pt.x-pressPoint.x)>=GetSystemMetricsForDpi(SM_CXDRAG,dpi) ||
+           std::abs(pt.y-pressPoint.y)>=GetSystemMetricsForDpi(SM_CYDRAG,dpi)) linkCanceled=true;
+        if(msg==WM_LBUTTONUP) {
+            RECT bounds{}; GetClientRect(link,&bounds);
+            bool open=secondClick && !linkCanceled && PtInRect(&bounds,pt);
+            linkPressed=false; secondClick=false; ReleaseCapture();
+            if(open) SendMessageW(GetParent(link),WM_COMMAND,
+                MAKEWPARAM(GetDlgCtrlID(link),BN_CLICKED),reinterpret_cast<LPARAM>(link));
+        }
+        return 0;
+    }
+    if(msg==WM_CAPTURECHANGED && linkPressed) {linkPressed=false;linkCanceled=true;}
+    if(msg==WM_KEYDOWN && w==VK_RETURN) {
+        if(!(l&(1UL<<30))) SendMessageW(GetParent(link),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(link),BN_CLICKED),reinterpret_cast<LPARAM>(link));
+        return 0;
+    }
+    return DefSubclassProc(link,msg,w,l);
+}
+
+// Keep the button strip clear of windowed resize targets. Update the native
+// accessible name of the middle button whenever its system command changes.
+void layoutFrame(HWND hwnd) {
+    RECT r{}; GetClientRect(hwnd,&r);
+    int h=pixels(hwnd,captionHeight), width=pixels(hwnd,buttonWidth);
+    int grip=IsZoomed(hwnd)?0:pixels(hwnd,6);
+    for(int i=0;i<3;++i)
+        MoveWindow(buttons[i],r.right-grip-(3-i)*width,grip,width,h-grip,TRUE);
+    SetWindowTextW(buttons[1],IsZoomed(hwnd)?L"Restore":L"Maximize");
+    MoveWindow(scene,0,h,r.right,std::max(0L,r.bottom-h),TRUE);
+    HDC dc=GetDC(hwnd);
+    linkBounds=wordmark(hwnd,dc,false,false);
+    ReleaseDC(hwnd,dc);
+    MoveWindow(repositoryLink,linkBounds.left,linkBounds.top,linkBounds.right-linkBounds.left,
+               linkBounds.bottom-linkBounds.top,TRUE);
+    InvalidateRect(hwnd,nullptr,FALSE);
+}
+
+// Owner-draw only the appearance. Native BUTTON windows retain names, focus,
+// Space activation, mouse capture and accessibility actions.
+void drawButton(HWND hwnd,const DRAWITEMSTRUCT& item) {
+    HDC dc=item.hDC;
+    POINT cursor{}; GetCursorPos(&cursor);
+    bool hot=WindowFromPoint(cursor)==item.hwndItem;
+    bool down=(item.itemState&ODS_SELECTED)!=0, focus=(item.itemState&ODS_FOCUS)!=0;
+    // Match the uninterrupted title field. Only the glyph signals interaction.
+    auto fill=CreateSolidBrush(field); FillRect(dc,&item.rcItem,fill); DeleteObject(fill);
+    int unit=pixels(hwnd,5), cx=item.rcItem.right/2, cy=item.rcItem.bottom/2;
+    auto pen=CreatePen(PS_SOLID,pixels(hwnd,1),down?RGB(255,137,196):focus?RGB(255,219,153):hot?RGB(205,177,205):RGB(100,92,111));
+    auto old=SelectObject(dc,pen);
+    auto line=[&](int x,int y,int xx,int yy){MoveToEx(dc,cx+x,cy+y,nullptr);LineTo(dc,cx+xx,cy+yy);};
+    auto box=[&](int x,int y,int xx,int yy){line(x,y,xx,y);line(xx,y,xx,yy);line(xx,yy,x,yy);line(x,yy,x,y);};
+    if(item.CtlID==firstButton) line(-unit,0,unit+1,0);
+    else if(item.CtlID==firstButton+1) {
+        if(IsZoomed(hwnd)) {
+            int d=pixels(hwnd,3);
+            box(-unit,-unit+d,unit-d,unit);
+            line(-unit+d,-unit+d,-unit+d,-unit);line(-unit+d,-unit,unit,-unit);
+            line(unit,-unit,unit,unit-d);line(unit,unit-d,unit-d,unit-d);
+        } else box(-unit,-unit,unit,unit);
+    } else { line(-unit,-unit,unit+1,unit+1);line(-unit,unit,unit+1,-unit-1); }
+    if(focus) line(-unit,unit+pixels(hwnd,4),unit+1,unit+pixels(hwnd,4));
+    SelectObject(dc,old); DeleteObject(pen);
+}
+
+// Let Windows perform dragging, double-click maximize and interactive resizing.
+LRESULT frameHit(HWND hwnd,LPARAM position) {
+    POINT p{(short)LOWORD(position),(short)HIWORD(position)}; ScreenToClient(hwnd,&p);
+    RECT r{}; GetClientRect(hwnd,&r);
+    if(!IsZoomed(hwnd)) {
+        int g=pixels(hwnd,6);
+        bool left=p.x<g,right=p.x>=r.right-g;
+        if(p.y<g) return left?HTTOPLEFT:right?HTTOPRIGHT:HTTOP;
+        if(p.y>=r.bottom-g) return left?HTBOTTOMLEFT:right?HTBOTTOMRIGHT:HTBOTTOM;
+        if(left||right) return left?HTLEFT:HTRIGHT;
+    }
+    return p.y<pixels(hwnd,captionHeight)?HTCAPTION:HTCLIENT;
+}
+
+// The top-level frame owns the system menu and accessible buttons. Its paint
+// region excludes all child windows, including the independently animated scene.
 LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     switch(msg) {
-        case WM_CREATE: SetTimer(hwnd,1,16,nullptr); return 0;
-        case WM_TIMER: InvalidateRect(hwnd,nullptr,FALSE); return 0;
-        case WM_SIZE:
-            if(view.target && w!=SIZE_MINIMIZED &&
-               FAILED(view.target->Resize(D2D1::SizeU(LOWORD(l),HIWORD(l))))) {view.brush.Reset();view.target.Reset();}
-            return 0;
-        case WM_PAINT: {PAINTSTRUCT ps{};BeginPaint(hwnd,&ps);view.paint(hwnd);EndPaint(hwnd,&ps);return 0;}
-        case WM_DESTROY: KillTimer(hwnd,1);PostQuitMessage(0);return 0;
-        default: return DefWindowProcW(hwnd,msg,w,l);
+    case WM_NCCALCSIZE: {
+        // Windows can maximize the outer sizing frame beyond the monitor.
+        // Keep the visible client and its controls inside the usable work area.
+        if(IsZoomed(hwnd)) {
+            auto client=reinterpret_cast<RECT*>(l);
+            MONITORINFO m{sizeof(m)};
+            if(GetMonitorInfoW(MonitorFromRect(client,MONITOR_DEFAULTTONEAREST),&m))
+                IntersectRect(client,client,&m.rcWork);
+        }
+        return 0;
     }
+    case WM_NCHITTEST: return frameHit(hwnd,l);
+    case WM_GETMINMAXINFO: {
+        MONITORINFO m{sizeof(m)};
+        if(GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&m)) {
+            auto info=reinterpret_cast<MINMAXINFO*>(l);
+            info->ptMaxPosition={m.rcWork.left-m.rcMonitor.left,m.rcWork.top-m.rcMonitor.top};
+            info->ptMaxSize={m.rcWork.right-m.rcWork.left,m.rcWork.bottom-m.rcWork.top};
+            info->ptMinTrackSize={pixels(hwnd,320),pixels(hwnd,240)};
+        }
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        auto r=reinterpret_cast<RECT*>(l);
+        SetWindowPos(hwnd,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);
+        view.brush.Reset(); view.target.Reset(); layoutFrame(hwnd); return 0;
+    }
+    case WM_CREATE: {
+        COLORREF border=DWMWA_COLOR_NONE;
+        DwmSetWindowAttribute(hwnd,DWMWA_BORDER_COLOR,&border,sizeof(border));
+        auto instance=reinterpret_cast<LPCREATESTRUCTW>(l)->hInstance;
+        scene=CreateWindowW(L"AfterglowScene",nullptr,WS_CHILD|WS_VISIBLE,0,0,0,0,hwnd,nullptr,instance,nullptr);
+        if(!scene) return -1;
+        repositoryLink=CreateWindowW(L"BUTTON",L"Double-click to open Afterglow on GitHub.",
+            WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,0,0,0,0,hwnd,
+            reinterpret_cast<HMENU>(104),instance,nullptr);
+        if(!repositoryLink || !SetWindowSubclass(repositoryLink,linkProc,1,0)) return -1;
+        ComPtr<IAccPropServices> accessibility;
+        if(SUCCEEDED(CoCreateInstance(CLSID_AccPropServices,nullptr,CLSCTX_INPROC_SERVER,
+                                      IID_PPV_ARGS(&accessibility)))) {
+            VARIANT role{}; role.vt=VT_I4; role.lVal=ROLE_SYSTEM_LINK;
+            accessibility->SetHwndProp(repositoryLink,static_cast<DWORD>(OBJID_CLIENT),CHILDID_SELF,PROPID_ACC_ROLE,role);
+        }
+        const wchar_t* names[]={L"Minimize",L"Maximize",L"Close"};
+        for(int i=0;i<3;++i) {
+            buttons[i]=CreateWindowW(L"BUTTON",names[i],WS_VISIBLE|WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,
+                0,0,0,0,hwnd,reinterpret_cast<HMENU>(INT_PTR(firstButton+i)),instance,nullptr);
+            if(!buttons[i]) return -1;
+        }
+        SetTimer(hwnd,1,16,nullptr); return 0;
+    }
+    case WM_TIMER: {
+        static HWND previousHot{};
+        POINT p{}; GetCursorPos(&p); HWND hit=WindowFromPoint(p);
+        HWND hot=(hit==repositoryLink||hit==buttons[0]||hit==buttons[1]||hit==buttons[2])?hit:nullptr;
+        if(previousHot!=hot) {
+            if(previousHot) InvalidateRect(previousHot,nullptr,FALSE);
+            if(hot) InvalidateRect(hot,nullptr,FALSE);
+            previousHot=hot;
+        }
+        InvalidateRect(scene,nullptr,FALSE); return 0;
+    }
+    case WM_COMMAND:
+        if(reinterpret_cast<HWND>(l)==repositoryLink && HIWORD(w)==BN_CLICKED) {
+#ifdef AFTERGLOW_LINK_TEST
+            static int opens=0;
+            SetWindowTextW(hwnd,(std::to_wstring(++opens)+L" "+repositoryUrl).c_str());
+#else
+            ShellExecuteW(hwnd,L"open",repositoryUrl,nullptr,nullptr,SW_SHOWNORMAL);
+#endif
+            return 0;
+        }
+        if(HIWORD(w)==BN_CLICKED && LOWORD(w)>=firstButton && LOWORD(w)<firstButton+3) {
+            UINT commands[]={SC_MINIMIZE,IsZoomed(hwnd)?UINT(SC_RESTORE):UINT(SC_MAXIMIZE),SC_CLOSE};
+            PostMessageW(hwnd,WM_SYSCOMMAND,commands[LOWORD(w)-firstButton],0); return 0;
+        }
+        break;
+    case WM_DRAWITEM: {
+        auto& item=*reinterpret_cast<DRAWITEMSTRUCT*>(l);
+        if(item.hwndItem==repositoryLink) {
+            HDC dc=item.hDC;
+            int saved=SaveDC(dc);
+            auto bg=CreateSolidBrush(field); FillRect(dc,&item.rcItem,bg); DeleteObject(bg);
+            SetViewportOrgEx(dc,-linkBounds.left,-linkBounds.top,nullptr);
+            POINT cursor{}; GetCursorPos(&cursor);
+            wordmark(hwnd,dc,true,GetFocus()==repositoryLink || WindowFromPoint(cursor)==repositoryLink);
+            RestoreDC(dc,saved);
+        } else drawButton(hwnd,item);
+        return TRUE;
+    }
+    case WM_SIZE: if(scene && w!=SIZE_MINIMIZED) layoutFrame(hwnd); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{}; HDC dc=BeginPaint(hwnd,&ps);
+        auto bg=CreateSolidBrush(field); FillRect(dc,&ps.rcPaint,bg); DeleteObject(bg);
+ EndPaint(hwnd,&ps); return 0;
+    }
+    case WM_DESTROY: KillTimer(hwnd,1);PostQuitMessage(0);return 0;
+    }
+    return DefWindowProcW(hwnd,msg,w,l);
 }
 }
 
@@ -492,8 +779,20 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
         return connected.load() && n>0 && peak>0.01f?0:1;
     }
     if(argv) LocalFree(argv);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    WNDCLASSW child{};
+    child.lpfnWndProc=sceneProc; child.lpszClassName=L"AfterglowScene"; child.hInstance=instance;
+    child.hCursor=LoadCursor(nullptr,IDC_ARROW);
+    if(!RegisterClassW(&child)) return 1;
+    // Keep the OFL face private to this process; Windows releases it at exit.
+    for(int id : {IDR_NEWSREADER,IDR_MANROPE}) {
+        auto resource=FindResourceW(instance,MAKEINTRESOURCEW(id),RT_RCDATA);
+        DWORD loadedFaces=0;
+        if(resource) AddFontMemResourceEx(LockResource(LoadResource(instance,resource)),
+            SizeofResource(instance,resource),nullptr,&loadedFaces);
+    }
     WNDCLASSEXW wc{};
-    wc.cbSize=sizeof(wc);
+    wc.cbSize=sizeof(wc); wc.style=CS_DBLCLKS;
     wc.hIcon=static_cast<HICON>(LoadImageW(instance,MAKEINTRESOURCEW(IDI_AFTERGLOW),IMAGE_ICON,
         GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON),LR_SHARED));
     wc.hIconSm=static_cast<HICON>(LoadImageW(instance,MAKEINTRESOURCEW(IDI_AFTERGLOW),IMAGE_ICON,
@@ -501,12 +800,15 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     wc.lpfnWndProc=proc;wc.hInstance=instance;wc.lpszClassName=L"Afterglow";
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     if(!RegisterClassExW(&wc)) return 1;
-    HWND hwnd=CreateWindowExW(0,wc.lpszClassName,L"Afterglow | System audio",WS_OVERLAPPEDWINDOW,
+    const HRESULT uiCom=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+    HWND hwnd=CreateWindowExW(0,wc.lpszClassName,L"Afterglow",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
                              CW_USEDEFAULT,CW_USEDEFAULT,900,700,nullptr,nullptr,instance,nullptr);
-    if(!hwnd) return 1;
+    if(!hwnd) { if(SUCCEEDED(uiCom)) CoUninitialize(); return 1; }
     std::jthread worker(listen);
+    std::jthread metadata(playing::monitor);
     ShowWindow(hwnd,show);
     MSG msg{};
-    while(GetMessageW(&msg,nullptr,0,0)>0) {TranslateMessage(&msg);DispatchMessageW(&msg);}
+    while(GetMessageW(&msg,nullptr,0,0)>0) {if(msg.message==WM_KEYDOWN && msg.wParam==VK_TAB) { SetFocus(GetNextDlgTabItem(hwnd,GetFocus()==hwnd?nullptr:GetFocus(),GetKeyState(VK_SHIFT)<0)); continue; } TranslateMessage(&msg);DispatchMessageW(&msg);}
+    if(SUCCEEDED(uiCom)) CoUninitialize();
     return 0;
 }

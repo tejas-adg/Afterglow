@@ -4,6 +4,7 @@
 #include <string_view>  // Standard C++ - compare tokens without copying them.
 
 namespace glow {
+inline constexpr wchar_t footerSeparator[] = L" \u00b7 ";
 // Format a display name locally. Fold ASCII case only for comparing our English
 // descriptors. Exact token matches keep incidental letters in names like MPCore.
 inline std::wstring deviceFooter(std::wstring_view name) {
@@ -23,6 +24,6 @@ inline std::wstring deviceFooter(std::wstring_view name) {
             token.push_back(c >= L'A' && c <= L'Z' ? c + (L'a' - L'A') : c);
         }
     }
-    return std::wstring(name) + L" \u00b7 Laptop";
+    return std::wstring(name) + footerSeparator + L"Laptop";
 }
 }

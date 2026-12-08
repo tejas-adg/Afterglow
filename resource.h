@@ -1,1 +1,3 @@
 #define IDI_AFTERGLOW 101
+#define IDR_NEWSREADER 102
+#define IDR_MANROPE 103
