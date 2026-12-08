@@ -17,3 +17,8 @@ add_test(NAME spectrum COMMAND spectrum_test)
 add_executable(now_playing_test now_playing_test.cpp)
 target_compile_features(now_playing_test PRIVATE cxx_std_20)
 add_test(NAME now_playing COMMAND now_playing_test)
+
+add_executable(wedge_geometry_test wedge_geometry_test.cpp)
+target_compile_features(wedge_geometry_test PRIVATE cxx_std_20)
+target_link_libraries(wedge_geometry_test PRIVATE d2d1)
+add_test(NAME wedge_geometry COMMAND wedge_geometry_test)
