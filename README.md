@@ -18,6 +18,8 @@ Afterglow listens to the default Windows multimedia playback endpoint through WA
 
 The 48 wedges divide the spectrum logarithmically. Each crown rounds or sharpens with its own band. Strong bass flexes the rim, sustained bass adds a gradual rebound, and bands near their peaks pull the ring slightly oval. The numbers inside show nominal band centers in hertz.
 
+Each wedge has a curved base that meets the outside of the solid pink stroke. As the ring swells or tilts, the base follows its contour. Each base spans 80% of its angular lane, leaving a gap even where the lowest and highest bands meet.
+
 Follow the labels past **15k** and you arrive back at **48**. Those frequencies sit at opposite ends of the spectrum but share an edge on the drawing. A moving label tugs the next by 75% per hop before the combined motion is bounded. Wrapping the indices keeps that elastic motion continuous across the seam.
 
 The labels use their own clock. Their swell and rebound take 30% longer than before, which makes an accent easier to follow around the circle. The ring and wedges keep their original timing.
@@ -52,7 +54,7 @@ Open `build-vs/Afterglow.slnx`, select **Release | x64** and the **Afterglow** s
 
 ## Development status
 
-[v0.0.9](https://github.com/tejas-adg/Afterglow/releases/tag/v0.0.9) is the tagged source-only pre-release. Current main adds custom window controls, the now-playing title and slower frequency-label motion. The footer still displays v0.0.9. Both x64 Release tests pass on the development machine.
+[v0.0.9](https://github.com/tejas-adg/Afterglow/releases/tag/v0.0.9) is the tagged source-only pre-release. Current main adds custom window controls, the now-playing title and slower frequency-label motion. The footer still displays v0.0.9. The spectrum, now-playing and wedge geometry tests pass in x64 Release on the development machine.
 
 Before internet distribution, set up Azure Artifact Signing Basic and a verified Public Trust profile. Sign and timestamp the final Release executable, verify its signature, and test it with Smart App Control enabled.
 

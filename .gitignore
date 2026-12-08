@@ -31,3 +31,5 @@
 !/assets/newsreader/OFL.txt
 !/assets/readme/live-window.png
 !/assets/readme/live-center.png
+!/wedge_geometry.h
+!/wedge_geometry_test.cpp

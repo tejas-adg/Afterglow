@@ -26,6 +26,7 @@
 #include <ksmedia.h>  // Windows SDK - PCM and IEEE-float subtype GUIDs identify the extensible audio format.
 #include <d2d1.h>  // Windows SDK - Direct2D draws the elliptical rim and fills the curved wedge paths.
 #include <dwrite.h>  // Windows SDK - DirectWrite creates the font format and cached label layouts.
+#include "wedge_geometry.h"  // Outer stroke contour and closed wedge paths.
 #include "now_playing.h"  // Read the metadata worker's published title.
 #include "device_footer.h"  // Afterglow - format the local device line without repeating its family.
 #include "frequency_label.h"  // Afterglow - frequencyLabel turns a center frequency into compact display text.
@@ -171,37 +172,6 @@ void listen(std::stop_token stop) {
         }
     }
     CoUninitialize();
-}
-
-// Local coordinates are in DIPs so Direct2D flattens the curves at display scale.
-// Build one closed Direct2D fill path using positive side length and base half-width in DIPs.
-// Level is this band's smoothed value in [0,1]. The shoulder spans 48% of the base width.
-// Its crown rises by width * level * (0.45 + 0.40 * level). Projecting the first handle along the side
-// and mirroring the final handles gives tangent continuity at both shoulders and the crest. Zero is flat.
-// Return an owning geometry pointer, or an empty pointer if creating or closing the path fails.
-ComPtr<ID2D1PathGeometry> wedgeOutline(ID2D1Factory* factory, float length, float width, float level) {
-    ComPtr<ID2D1PathGeometry> path;
-    ComPtr<ID2D1GeometrySink> sink;
-    if(FAILED(factory->CreatePathGeometry(&path)) || FAILED(path->Open(&sink))) return {};
-    const float shoulder=0.48f*width;
-    const float rise=width*level*(0.45f+0.40f*level);
-    const float crest=length+rise;
-    const float lead=0.52f*rise;
-    const float inset=lead*(width-shoulder)/length;
-    const float handle=shoulder*(0.64f-0.14f*level);
-    sink->BeginFigure({0,-width},D2D1_FIGURE_BEGIN_FILLED);
-    sink->AddLine({length,-shoulder});
-    if(level>0) {
-        // The first handle follows the side. Mirrored crest handles share a tangent.
-        sink->AddBezier({{length+lead,-shoulder+inset},{crest,-handle},{crest,0}});
-        sink->AddBezier({{crest,handle},{length+lead,shoulder-inset},{length,shoulder}});
-    } else {
-        sink->AddLine({length,shoulder});
-    }
-    sink->AddLine({0,width});
-    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-    if(FAILED(sink->Close())) return {};
-    return path;
 }
 
 // Round an on-disk byte count to one decimal in binary kibibytes (1024 bytes).
@@ -442,7 +412,6 @@ struct View {
         const auto combined=pull+flex;
         const float stretch=std::min(0.04f,std::abs(combined));
         const float angle=0.5f*std::arg(combined);
-        const float axisX=std::cos(angle), axisY=std::sin(angle);
         const float rx=r*(1+stretch), ry=r*(1-stretch);
         const auto rim=D2D1::Ellipse(center,rx,ry);
         canvas->SetTransform(D2D1::Matrix3x2F::Rotation(angle*180/std::numbers::pi_v<float>,center));
@@ -451,7 +420,7 @@ struct View {
             canvas->DrawEllipse(rim,brush.Get(),float(layer*6));
         }
         brush->SetColor(D2D1::ColorF(1.0f,0.53f,0.76f,0.58f));
-        canvas->DrawEllipse(rim,brush.Get(),1.8f);
+        canvas->DrawEllipse(rim,brush.Get(),glow::rimStroke);
         // Compute all uncoupled displacements before applying circular weights.
         const float font=std::min(12.0f,radius*0.035f);
         // A maximally contracted rim has radius 0.96 times its swollen radius.
@@ -470,15 +439,14 @@ struct View {
         for(int i=0;i<glow::Bands;++i) {
             const float t=float(i)/glow::Bands, a=2*std::numbers::pi_v<float>*t-1.5707963f;
             const float x=std::cos(a), y=std::sin(a), v=smoothed[i], d=span*(0.008f+0.16f*v*v);
-            // Resolve the unit ray in the ellipse's own axes. Substitution in
-            // (X/rx)^2 + (Y/ry)^2 = 1 gives the rim distance along that ray.
-            const float along=x*axisX+y*axisY, across=y*axisX-x*axisY;
-            const float base=1.0f/std::hypot(along/rx,across/ry)+4;
-            const float halfWidth=0.8f*base*std::tan(std::numbers::pi_v<float>/glow::Bands);
-            canvas->SetTransform(D2D1::Matrix3x2F(x,y,-y,x,
-                                                  center.x+base*x,center.y+base*y));
+            // Occupy 80% of each angular lane, including across the 47/0 seam.
+            constexpr float halfLane=0.8f*std::numbers::pi_v<float>/glow::Bands;
+            const float axis=a-angle;
+            const auto left=glow::rimEdge(rx,ry,axis,-halfLane), middle=glow::rimEdge(rx,ry,axis,0);
+            const auto right=glow::rimEdge(rx,ry,axis,halfLane);
+            canvas->SetTransform(D2D1::Matrix3x2F(x,y,-y,x,center.x,center.y));
             brush->SetColor(D2D1::ColorF(1.0f,0.35f+0.38f*(1-t),0.24f+0.69f*t,0.15f+0.65f*v));
-            auto outline=wedgeOutline(factory.Get(),d,halfWidth,v);
+            auto outline=glow::wedgeOutline(factory.Get(),d,v,left,middle,right);
             if(outline) canvas->FillGeometry(outline.Get(),brush.Get());
             // Scale with the resting radius so text stays stable as the rim flexes.
             // All 48 tracks leave room for upright text at the top and bottom.
